@@ -118,10 +118,17 @@ jobs:
           curl -fsSL "https://github.com/google/fonts/raw/main/ofl/anton/Anton-Regular.ttf"             -o ~/.local/share/fonts/Anton-Regular.ttf || true
           fc-cache -fv > /dev/null 2>&1 || true
 
+      - name: Setup Deno (JavaScript runtime for yt-dlp YouTube EJS)
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install --upgrade -r requirements.txt
+          yt-dlp --version
+          deno --version
 
       - name: Install OpenCode AI CLI (v2)
         run: |
