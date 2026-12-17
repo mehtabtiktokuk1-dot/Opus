@@ -70,9 +70,21 @@ def env_bool(name: str, default: bool = True) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "y", "on"}
 
 
-def run_cmd(cmd: list[str], check: bool = True, capture: bool = False) -> subprocess.CompletedProcess:
+def run_cmd(
+    cmd: list[str],
+    check: bool = True,
+    capture: bool = False,
+    timeout: int = 600,
+) -> subprocess.CompletedProcess:
     print(f"[CMD] {' '.join(cmd)}", flush=True)
-    return subprocess.run(cmd, check=check, text=True, capture_output=capture)
+    return subprocess.run(
+        cmd,
+        check=check,
+        text=True,
+        capture_output=capture,
+        stdin=subprocess.DEVNULL,
+        timeout=timeout,
+    )
 
 
 def slugify(text: str, max_len: int = 40) -> str:
@@ -236,20 +248,32 @@ def download_video(url: str) -> tuple[Path, dict[str, Any]]:
 def transcribe_video(video_path: Path, model_size: str, language: str) -> tuple[list[dict[str, Any]], str]:
     from faster_whisper import WhisperModel
 
-    print(f"[WHISPER] Loading model={model_size}, language={language}", flush=True)
-    model = WhisperModel(model_size, device="cpu", compute_type="int8")
+    audio_wav = WORKDIR / "audio_16k.wav"
+    print("[AUDIO] Extracting lightweight 16kHz mono WAV for fast transcription...", flush=True)
+    run_cmd([
+        "ffmpeg", "-y", "-i", str(video_path),
+        "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+        str(audio_wav),
+    ], timeout=300)
+
+    threads = os.cpu_count() or 4
+    print(f"[WHISPER] Loading model={model_size}, language={language}, threads={threads}", flush=True)
+    model = WhisperModel(model_size, device="cpu", compute_type="int8", cpu_threads=threads)
 
     lang_arg = None if language.lower() == "auto" else language.lower()
     segments_gen, info = model.transcribe(
-        str(video_path),
+        str(audio_wav),
         language=lang_arg,
         word_timestamps=True,
         vad_filter=True,
+        beam_size=1,
     )
 
     segments: list[dict[str, Any]] = []
     prompt_lines: list[str] = []
-    for seg in segments_gen:
+    for idx, seg in enumerate(segments_gen, 1):
+        if idx == 1 or idx % 15 == 0:
+            print(f"[WHISPER] Progress: seg {idx} @ {fmt_mmss(seg.end)}", flush=True)
         words = []
         if seg.words:
             for w in seg.words:
@@ -335,10 +359,24 @@ def pick_clips_with_opencode(
         )
         cmd = [opencode_bin, "run", "--standalone", "--model", resolved_model, "--file", str(prompt_path), inst]
         print(f"[OPENCODE] Attempt {attempt + 1}/2 using model={resolved_model}", flush=True)
-        res = subprocess.run(cmd, text=True, capture_output=True)
-        chunk = (res.stdout or "") + "\n" + (res.stderr or "")
-        all_raw.append(f"--- ATTEMPT {attempt + 1} (rc={res.returncode}) ---\n{chunk}")
-        parsed = extract_json_payload(res.stdout or "") or extract_json_payload(chunk)
+        try:
+            res = subprocess.run(
+                cmd,
+                text=True,
+                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                timeout=180,
+            )
+            rc = res.returncode
+            chunk = (res.stdout or "") + "\n" + (res.stderr or "")
+            stdout_txt = res.stdout or ""
+        except subprocess.TimeoutExpired:
+            print(f"[OPENCODE] Attempt {attempt + 1} timed out after 180s!", flush=True)
+            rc = -1
+            chunk = "TIMEOUT after 180s"
+            stdout_txt = ""
+        all_raw.append(f"--- ATTEMPT {attempt + 1} (rc={rc}) ---\n{chunk}")
+        parsed = extract_json_payload(stdout_txt) or extract_json_payload(chunk)
         if parsed and isinstance(parsed.get("clips"), list) and len(parsed["clips"]) > 0:
             break
 
@@ -399,7 +437,7 @@ def detect_keep_intervals(
         "-af", f"silencedetect=noise={noise_db}:d={min_silence}",
         "-f", "null", "-",
     ]
-    res = subprocess.run(cmd, text=True, capture_output=True)
+    res = subprocess.run(cmd, text=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=180)
     log = res.stderr or ""
 
     silences: list[tuple[float, float]] = []
@@ -513,10 +551,16 @@ def analyze_faces(video_path: Path, sample_step_sec: float = 0.5) -> dict[str, A
     left_xs: list[float] = []
     right_xs: list[float] = []
 
-    for f_idx in range(0, total_frames, step):
-        cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
-        ok, frame = cap.read()
+    f_idx = 0
+    while True:
+        if not cap.grab():
+            break
+        if f_idx % step != 0:
+            f_idx += 1
+            continue
+        ok, frame = cap.retrieve()
         if not ok or frame is None:
+            f_idx += 1
             continue
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         min_face = max(36, int(min(w, h) * 0.08))
@@ -534,6 +578,7 @@ def analyze_faces(video_path: Path, sample_step_sec: float = 0.5) -> dict[str, A
         elif len(boxes) == 1:
             single_face_hits += 1
         samples.append((f_idx, boxes))
+        f_idx += 1
     cap.release()
 
     total_samples = max(1, len(samples))
@@ -892,7 +937,7 @@ def render_clip(
             "-map", "0:v:0", "-map", "1:a:0",
             "-vf", vf,
             "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
-            "-c:v", "libx264", "-preset", "medium", "-crf", "21",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
             "-c:a", "aac", "-b:a", "128k",
             "-movflags", "+faststart",
             str(mp4_path),
@@ -909,7 +954,7 @@ def render_clip(
             "-filter_complex", fc,
             "-map", "[vfinal]", "-map", "0:a:0",
             "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
-            "-c:v", "libx264", "-preset", "medium", "-crf", "21",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
             "-c:a", "aac", "-b:a", "128k",
             "-movflags", "+faststart",
             str(mp4_path),
@@ -975,7 +1020,7 @@ def main() -> int:
     hook_banner = env_bool("HOOK_BANNER", True)
     progress_bar = env_bool("PROGRESS_BAR", True)
     language = os.environ.get("VIDEO_LANGUAGE", "auto")
-    whisper_model = os.environ.get("WHISPER_MODEL", "small")
+    whisper_model = os.environ.get("WHISPER_MODEL", "base")
     opencode_model = os.environ.get("OPENCODE_MODEL", "auto-free")
     custom_prompt = os.environ.get("CUSTOM_PROMPT", "")
 
@@ -1022,6 +1067,12 @@ def main() -> int:
             progress_bar=progress_bar,
         )
         results.append(res)
+        # Save incrementally so partial artifacts are never lost
+        (OUTDIR / "clips.json").write_text(
+            json.dumps({"source_title": video_title, "source_url": video_url, "clips": results}, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        write_summary(video_title, video_url, results)
 
     (OUTDIR / "clips.json").write_text(
         json.dumps({"source_title": video_title, "source_url": video_url, "clips": results}, indent=2, ensure_ascii=False),
