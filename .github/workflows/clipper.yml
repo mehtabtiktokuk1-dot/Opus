@@ -72,9 +72,9 @@ on:
         default: "auto"
         type: string
       whisper_model:
-        description: "Transcription model (small = balanced, medium = most accurate)"
+        description: "Transcription model (base = fast CPU, small = balanced, medium = slow)"
         required: false
-        default: "small"
+        default: "base"
         type: choice
         options:
           - "tiny"
@@ -102,10 +102,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
           cache: "pip"
@@ -151,6 +151,7 @@ jobs:
 
       - name: Run OpenCode Opus Clipper Pro pipeline
         env:
+          PYTHONUNBUFFERED: "1"
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -183,7 +184,7 @@ jobs:
 
       - name: Upload generated clips artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: opus-clips-pro-${{ github.run_id }}
           path: output/
