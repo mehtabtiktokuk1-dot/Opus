@@ -175,19 +175,50 @@ def get_video_info(video_path: Path) -> tuple[int, int, float, float]:
 def download_video(url: str) -> tuple[Path, dict[str, Any]]:
     WORKDIR.mkdir(parents=True, exist_ok=True)
     video_tpl = str(WORKDIR / "source.%(ext)s")
-    cmd = [
+
+    base_args = [
         "yt-dlp",
         "--no-playlist",
-        "--merge-output-format", "mp4",
-        "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/best",
+        "--remote-components", "ejs:github",
         "--write-info-json",
         "-o", video_tpl,
     ]
+    deno_bin = shutil.which("deno")
+    node_bin = shutil.which("node")
+    if deno_bin:
+        base_args.extend(["--js-runtimes", f"deno:{deno_bin}"])
+    elif node_bin:
+        base_args.extend(["--js-runtimes", f"node:{node_bin}"])
+
     cookies_file = Path("/tmp/cookies.txt")
     if cookies_file.exists() and cookies_file.stat().st_size > 0:
-        cmd.extend(["--cookies", str(cookies_file)])
-    cmd.append(url)
-    run_cmd(cmd)
+        base_args.extend(["--cookies", str(cookies_file)])
+
+    attempts = [
+        base_args + [
+            "--merge-output-format", "mp4",
+            "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/best",
+            url,
+        ],
+        base_args + [
+            "-t", "mp4",
+            "--extractor-args", "youtube:player_client=default,-tv_downgraded",
+            url,
+        ],
+    ]
+
+    last_err: Exception | None = None
+    for i, cmd in enumerate(attempts, 1):
+        try:
+            print(f"[YTDLP] Download attempt {i}/{len(attempts)}", flush=True)
+            run_cmd(cmd)
+            last_err = None
+            break
+        except subprocess.CalledProcessError as exc:
+            last_err = exc
+            print(f"[YTDLP] Attempt {i} failed (exit {exc.returncode}); trying fallback...", flush=True)
+    if last_err is not None:
+        raise last_err
 
     video_path = WORKDIR / "source.mp4"
     if not video_path.exists():
