@@ -1,0 +1,184 @@
+name: OpenCode Opus Clipper Pro
+
+on:
+  workflow_dispatch:
+    inputs:
+      video_url:
+        description: "Video URL (YouTube, Vimeo, ya direct MP4 link)"
+        required: true
+        type: string
+      num_clips:
+        description: "Kitne viral clips banane hain (1-10)"
+        required: false
+        default: "3"
+        type: string
+      clip_duration:
+        description: "Target clip duration"
+        required: false
+        default: "30-60s"
+        type: choice
+        options:
+          - "15-30s"
+          - "30-60s"
+          - "60-90s"
+          - "auto"
+      aspect_ratio:
+        description: "Output aspect ratio"
+        required: false
+        default: "9:16"
+        type: choice
+        options:
+          - "9:16"
+          - "1:1"
+          - "16:9"
+      reframe_mode:
+        description: "Framing mode (auto_smart = dynamic track + split-screen + blur fallback)"
+        required: false
+        default: "auto_smart"
+        type: choice
+        options:
+          - "auto_smart"
+          - "face_track"
+          - "split_screen"
+          - "blur_fit"
+          - "center"
+      caption_style:
+        description: "Subtitle / caption style"
+        required: false
+        default: "opus_pro"
+        type: choice
+        options:
+          - "opus_pro"
+          - "minimal"
+          - "none"
+      remove_silence:
+        description: "Auto dead-pause / silence cutting (fast jump cuts)"
+        required: false
+        default: true
+        type: boolean
+      hook_banner:
+        description: "First 3.5s top hook headline banner"
+        required: false
+        default: true
+        type: boolean
+      progress_bar:
+        description: "Retention progress bar at top edge"
+        required: false
+        default: true
+        type: boolean
+      language:
+        description: "Video language code (auto, en, ur, hi, etc.)"
+        required: false
+        default: "auto"
+        type: string
+      whisper_model:
+        description: "Transcription model (small = balanced, medium = most accurate)"
+        required: false
+        default: "small"
+        type: choice
+        options:
+          - "tiny"
+          - "base"
+          - "small"
+          - "medium"
+      opencode_model:
+        description: "auto-free (no API key needed) ya koi bhi provider/model"
+        required: false
+        default: "auto-free"
+        type: string
+      custom_prompt:
+        description: "Optional focus instructions (e.g. 'business tips, funny moments')"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  generate-clips:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install system dependencies (ffmpeg, fonts, Urdu/emoji support)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends             ffmpeg             fonts-dejavu-core             fonts-liberation             fonts-montserrat             fonts-noto-core             fonts-noto-color-emoji             fontconfig
+          mkdir -p ~/.local/share/fonts
+          curl -fsSL "https://github.com/google/fonts/raw/main/ofl/anton/Anton-Regular.ttf"             -o ~/.local/share/fonts/Anton-Regular.ttf || true
+          fc-cache -fv > /dev/null 2>&1 || true
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Install OpenCode AI CLI (v2)
+        run: |
+          curl -fsSL https://opencode.ai/v2/install | bash
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+          "$HOME/.opencode/bin/opencode" --version
+
+      - name: List available free OpenCode models
+        continue-on-error: true
+        run: |
+          "$HOME/.opencode/bin/opencode" models opencode || true
+
+      - name: Prepare optional YouTube cookies
+        if: ${{ env.HAS_COOKIES == 'true' }}
+        env:
+          HAS_COOKIES: ${{ secrets.YTDLP_COOKIES != '' }}
+          YTDLP_COOKIES: ${{ secrets.YTDLP_COOKIES }}
+        run: |
+          printf '%s' "$YTDLP_COOKIES" > /tmp/cookies.txt
+
+      - name: Run OpenCode Opus Clipper Pro pipeline
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          VIDEO_URL: ${{ inputs.video_url }}
+          NUM_CLIPS: ${{ inputs.num_clips }}
+          CLIP_DURATION: ${{ inputs.clip_duration }}
+          ASPECT_RATIO: ${{ inputs.aspect_ratio }}
+          REFRAME_MODE: ${{ inputs.reframe_mode }}
+          CAPTION_STYLE: ${{ inputs.caption_style }}
+          REMOVE_SILENCE: ${{ inputs.remove_silence }}
+          HOOK_BANNER: ${{ inputs.hook_banner }}
+          PROGRESS_BAR: ${{ inputs.progress_bar }}
+          VIDEO_LANGUAGE: ${{ inputs.language }}
+          WHISPER_MODEL: ${{ inputs.whisper_model }}
+          OPENCODE_MODEL: ${{ inputs.opencode_model }}
+          CUSTOM_PROMPT: ${{ inputs.custom_prompt }}
+        run: |
+          python scripts/pipeline.py
+
+      - name: Write workflow summary
+        if: always()
+        run: |
+          if [ -f output/summary.md ]; then
+            cat output/summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No summary.md generated. Check logs above." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload generated clips artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: opus-clips-pro-${{ github.run_id }}
+          path: output/
+          retention-days: 14
+          if-no-files-found: warn
